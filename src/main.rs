@@ -87,10 +87,10 @@ fn parse_args() -> Config {
     cfg
 }
 
-fn build_payload(name: &str) -> Value {
+fn build_payload(name: &str, seed: &str) -> Value {
     json!({
         "name": name,
-        "seed": "CLASS-2026",
+        "seed": seed,
         "total_time_sec": 86,
         "answers": [
             {"id": 1,  "cat": "matrices", "diff": 1, "answered": true, "correct": false, "time_sec": 41, "changes": 0},
@@ -138,21 +138,30 @@ fn fast_uuid_v4() -> String {
     s
 }
 
-/// Сериализует payload один раз и разрезает по маркеру имени,
+/// Сериализует payload один раз и разрезает по маркерам имени и сида,
 /// чтобы в горячем цикле не клонировать JSON-дерево и не сериализовать его заново.
-fn build_template() -> (String, String) {
-    const MARKER: &str = "__PLAYER_NAME__";
-    let serialized = build_payload(MARKER).to_string();
-    let pos = serialized.find(MARKER).expect("маркер имени не найден");
+fn build_template() -> (String, String, String) {
+    const NAME_MARKER: &str = "__PLAYER_NAME__";
+    const SEED_MARKER: &str = "__GAME_SEED__";
+    let serialized = build_payload(NAME_MARKER, SEED_MARKER).to_string();
+    let name_pos = serialized.find(NAME_MARKER).expect("маркер имени не найден");
+    let seed_pos = serialized.find(SEED_MARKER).expect("маркер сида не найден");
     (
-        serialized[..pos].to_string(),
-        serialized[pos + MARKER.len()..].to_string(),
+        serialized[..name_pos].to_string(),
+        serialized[name_pos + NAME_MARKER.len()..seed_pos].to_string(),
+        serialized[seed_pos + SEED_MARKER.len()..].to_string(),
     )
+}
+
+/// Случайный код варианта в том же формате, что генерирует фронтенд: "NX-1234".
+fn fast_seed() -> u32 {
+    fastrand::u32(1000..=9999)
 }
 
 struct Outcome {
     index: usize,
     name: String,
+    seed: String,
     status: Option<u16>,
     elapsed_ms: u128,
     sent_bytes: usize,
@@ -167,6 +176,7 @@ async fn send_one(
     payload: String,
     index: usize,
     name: String,
+    seed: String,
 ) -> Outcome {
     let sent_bytes = payload.len() + req_header_bytes;
     let started = Instant::now();
@@ -192,6 +202,7 @@ async fn send_one(
             Outcome {
                 index,
                 name,
+                seed,
                 status: Some(status),
                 elapsed_ms,
                 sent_bytes,
@@ -202,6 +213,7 @@ async fn send_one(
         Err(e) => Outcome {
             index,
             name,
+            seed,
             status: None,
             elapsed_ms,
             sent_bytes,
@@ -217,6 +229,7 @@ async fn worker(
     url: Arc<Url>,
     url_len: usize,
     prefix: Arc<String>,
+    mid: Arc<String>,
     suffix: Arc<String>,
     next: Arc<AtomicUsize>,
     total: usize,
@@ -230,11 +243,16 @@ async fn worker(
             break;
         }
         let name = fast_uuid_v4();
-        let mut payload = String::with_capacity(prefix.len() + name.len() + suffix.len());
+        let seed_num = fast_seed();
+        let seed = format!("NX-{seed_num}");
+        let mut payload =
+            String::with_capacity(prefix.len() + name.len() + mid.len() + seed.len() + suffix.len());
         payload.push_str(&prefix);
         payload.push_str(&name);
+        payload.push_str(&mid);
+        payload.push_str(&seed);
         payload.push_str(&suffix);
-        let out = send_one(client.clone(), url_str, req_header_bytes, payload, i + 1, name).await;
+        let out = send_one(client.clone(), url_str, req_header_bytes, payload, i + 1, name, seed).await;
         if tx.send(out).await.is_err() {
             break;
         }
@@ -260,8 +278,9 @@ fn mbyte(bytes: u64, secs: f64) -> f64 {
 #[tokio::main]
 async fn main() {
     let cfg = parse_args();
-    let (prefix, suffix) = build_template();
+    let (prefix, mid, suffix) = build_template();
     let prefix = Arc::new(prefix);
+    let mid = Arc::new(mid);
     let suffix = Arc::new(suffix);
     let url: Arc<Url> = Arc::new(cfg.url.parse().expect("--url: некорректный адрес"));
     let url_len = url.as_str().len();
@@ -286,6 +305,7 @@ async fn main() {
             url.clone(),
             url_len,
             prefix.clone(),
+            mid.clone(),
             suffix.clone(),
             next.clone(),
             cfg.total,
@@ -333,11 +353,12 @@ async fn main() {
                         _ => "неизвестно".to_string(),
                     };
                     let detail = format!(
-                        "#{} HTTP {} {} мс name={} {}",
+                        "#{} HTTP {} {} мс name={} seed={} {}",
                         out.index,
                         out.status.map(|c| c.to_string()).unwrap_or_else(|| "-".into()),
                         out.elapsed_ms,
                         out.name,
+                        out.seed,
                         out.error.clone().unwrap_or_default()
                     );
                     let entry = errors.entry(key).or_insert((0, detail));
@@ -398,5 +419,31 @@ async fn main() {
     }
     if net_failed > 0 {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_builds_valid_payload_with_random_name_and_seed() {
+        let (prefix, mid, suffix) = build_template();
+        let name = fast_uuid_v4();
+        let seed = format!("NX-{}", fast_seed());
+        let payload = format!("{prefix}{name}{mid}{seed}{suffix}");
+        let v: Value = serde_json::from_str(&payload).expect("payload должен быть валидным JSON");
+        assert_eq!(v["name"], name);
+        assert_eq!(v["seed"], seed);
+        assert_eq!(v["answers"].as_array().unwrap().len(), 20);
+        assert_eq!(v["save"], true);
+    }
+
+    #[test]
+    fn seed_format_matches_frontend() {
+        for _ in 0..1000 {
+            let s = fast_seed();
+            assert!((1000..=9999).contains(&s));
+        }
     }
 }
